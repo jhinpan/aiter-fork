@@ -1,6 +1,7 @@
 import fcntl
 import json
 import os
+import pathlib
 import re
 import shutil
 import stat
@@ -2162,6 +2163,38 @@ class ValidateKernelPrTests(unittest.TestCase):
         self.assertEqual("ok", result["status"])
         self.assertAlmostEqual(2.0, result["columns"]["kernel us"]["median_ratio"], 3)
 
+    def test_a_patch_that_adds_a_kernel_is_not_a_test_only_change(self):
+        # `git diff --name-only HEAD` lists tracked modifications only, and `git apply` adds
+        # a new file as UNTRACKED -- so a PR that ADDS a kernel read as touching no kernel
+        # code. kernel_files_changed decides whether a widened tolerance is a deterministic
+        # blocker or a NEEDS_WORK pending justification, so a PR adding a kernel AND
+        # adjusting its tolerance was told "test-only change widens comparison tolerance"
+        # and blocked. Reported by @zufayu on #5174.
+        def add_kernel_and_widen(repo):
+            (repo / "aiter" / "ops").mkdir(parents=True, exist_ok=True)
+            (repo / "aiter" / "ops" / "newkernel.py").write_text(
+                "def newkernel(x):\n    return x * 2\n"
+            )
+            path = repo / "tests" / "test_sample.py"
+            path.write_text(path.read_text().replace("atol = 1e-5", "atol = 1e-2"))
+
+        patch = self.fixture.make_patch(add_kernel_and_widen, "adds-kernel.patch")
+        result, report = self.fixture.validate(patch, grid=False, perf=False)
+
+        policy = report["stages"]["test_policy"]
+        self.assertTrue(policy["kernel_files_changed"])
+        details = [item["detail"] for item in report["findings"]]
+        self.assertFalse(
+            any("test-only change widens" in d for d in details), details
+        )
+        self.assertTrue(
+            any("kernel code also changed" in d for d in details), details
+        )
+        self.assertNotEqual("BLOCK", report["verdict"])
+        self.assertNotEqual(
+            [], [i for i in report["findings"] if i["severity"] == "should-fix"]
+        )
+
 
 def new_file_diff(path, source):
     """A diff that CREATES `path` with `source`.
@@ -2686,6 +2719,55 @@ class ProbeReceiptTests(unittest.TestCase):
         self.assertEqual(0, result["shape_capture"]["observed"])
         self.assertIn("makes no claim", result["shape_capture"]["note"])
 
+    def test_a_raising_target_does_not_write_a_zero_exit_receipt(self):
+        # aiter's op_tests fail by raising, not by calling sys.exit. The shim caught only
+        # SystemExit, so an uncaught AssertionError left `status` at 0 and the `finally`
+        # wrote a receipt claiming pytest_exitstatus: 0 for a run that had just failed --
+        # and validate_evidence credits a receipt whose exit status is zero, so a red run
+        # supplied evidence for a green one. Reported by @zufayu on #5174.
+        root = pathlib.Path(tempfile.mkdtemp())
+        try:
+            (root / "kern.py").write_text(
+                "def run_kernel(M, N):\n    return M * N\n"
+            )
+            (root / "target.py").write_text(
+                "import os, sys\n"
+                "sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\n"
+                "from kern import run_kernel\n"
+                "\n"
+                "def main():\n"
+                "    run_kernel(7, 257)\n"
+                "    assert False, 'numerical check failed'\n"
+                "\n"
+                "if __name__ == '__main__':\n"
+                "    main()\n"
+            )
+            receipt = root / "receipt.json"
+            probe = root / "probe_mod.py"
+            probe.write_text(
+                (SKILL_DIR / "validation_probe.py").read_text()
+                + f"\n_VALIDATION_EXPECTED_ROUTE = 'kern:run_kernel'\n"
+                f"_VALIDATION_SHAPE_VARS = 'M,N'\n"
+                f"_VALIDATION_RECEIPT_PATH = {str(receipt)!r}\n"
+            )
+            env = os.environ.copy()
+            env["PYTHONPATH"] = str(root)
+            result = run(
+                [sys.executable, str(SKILL_DIR / "run_script_with_probe.py"),
+                 "probe_mod", str(root / "target.py")],
+                env=env, check=False,
+            )
+
+            self.assertNotEqual(0, result.returncode)
+            self.assertIn("AssertionError", result.stderr)
+            data = json.loads(receipt.read_text())
+            # The receipt is still written -- "the route ran and then the target failed" is
+            # exactly the evidence a reviewer needs -- but it may not claim a clean exit.
+            self.assertEqual(1, data["pytest_exitstatus"])
+            self.assertEqual(["kern:run_kernel"], data["kernel_symbols"])
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
 
 class EvidenceCheckerTests(unittest.TestCase):
     """Unit-level checks on validate_evidence.py, where the report's numbers come from."""
@@ -2815,6 +2897,40 @@ class EvidenceCheckerTests(unittest.TestCase):
         self.assertTrue(basis)
         self.assertIn("aiter", basis)
         self.assertIn("not evidence", basis)
+
+    def test_a_multi_route_receipt_is_compared_as_a_set(self):
+        # --expected-route accepts a comma-separated list and the probe records the observed
+        # set the same way, but the two were compared as opaque strings: the caller's
+        # spelling had to match the probe's sort order, and the second assertion asked
+        # whether the joined string "a,b" was an element of ["a", "b"], which it never is.
+        # Two routes could not be satisfied at all. Reported by @zufayu on #5174.
+        root = pathlib.Path(tempfile.mkdtemp())
+        try:
+            receipt = root / "receipt.json"
+            receipt.write_text(json.dumps({
+                "schema_version": 1,
+                "producer": "validate-kernel-pr.validation_probe",
+                "route": "mod_a:fn_a,mod_b:fn_b",
+                "kernel_symbols": ["mod_a:fn_a", "mod_b:fn_b"],
+                "executed_shapes": [], "shape_vars": [], "pytest_exitstatus": 0,
+            }))
+
+            # Deliberately the reverse of the probe's sort order.
+            result = json.loads(run([
+                sys.executable, str(SKILL_DIR / "validate_evidence.py"), "receipt",
+                str(receipt), "--expected-route", "mod_b:fn_b,mod_a:fn_a", "--grid", "",
+            ]).stdout)
+            self.assertEqual("pass", result["status"])
+
+            # A route that genuinely did not run is still refused, by name.
+            missing = json.loads(run([
+                sys.executable, str(SKILL_DIR / "validate_evidence.py"), "receipt",
+                str(receipt), "--expected-route", "mod_a:fn_a,mod_c:fn_c", "--grid", "",
+            ]).stdout)
+            self.assertEqual("skip", missing["status"])
+            self.assertIn("mod_c:fn_c", missing["note"])
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
 
 
 class IndexScannerTests(unittest.TestCase):

@@ -63,7 +63,14 @@ def validate_receipt(
             "status": "skip",
             "note": "execution receipt was not produced by validator instrumentation",
         }
-    if receipt.get("route") != expected_route:
+    # --expected-route accepts a comma-separated list, and the probe records the observed
+    # set the same way. Comparing the two as opaque STRINGS made a multi-route run
+    # unsatisfiable in two ways: the caller's spelling had to match the probe's sort order,
+    # and `expected_route in symbols` below asked whether the joined string "a,b" was an
+    # element of ["a", "b"], which it can never be. Compare the sets.
+    expected_routes = {r.strip() for r in expected_route.split(",") if r.strip()}
+    observed_routes = {r.strip() for r in (receipt.get("route") or "").split(",") if r.strip()}
+    if observed_routes != expected_routes:
         return {
             "status": "skip",
             "note": (
@@ -80,10 +87,14 @@ def validate_receipt(
             "status": "skip",
             "note": "execution receipt has no kernel_symbols route proof",
         }
-    if expected_route not in symbols:
+    missing = sorted(expected_routes - set(symbols))
+    if missing:
         return {
             "status": "skip",
-            "note": "expected route is absent from observed kernel_symbols",
+            "note": (
+                "expected route(s) absent from observed kernel_symbols: "
+                + ", ".join(missing)
+            ),
         }
     expected_shapes = [shape.strip() for shape in grid.split(";") if shape.strip()]
     # The pytest channel substitutes the grid into the TEST's parameters, while the receipt
