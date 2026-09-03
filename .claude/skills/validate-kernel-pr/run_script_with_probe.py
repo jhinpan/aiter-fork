@@ -20,6 +20,7 @@ from __future__ import annotations
 import importlib
 import runpy
 import sys
+import traceback
 
 
 class _Config:
@@ -63,6 +64,15 @@ def main(argv: list[str]) -> int:
         else:
             print(code, file=sys.stderr)
             status = 1
+    except BaseException:  # noqa: BLE001 - the target's failure is the result, not ours
+        # A target that RAISES rather than calling sys.exit -- an uncaught AssertionError is
+        # the standard shape of aiter's op_tests/*.py -- used to leave `status` at 0, and the
+        # `finally` below then wrote a receipt saying `pytest_exitstatus: 0` for a run that
+        # had just failed. `validate_evidence` credits a receipt whose exit status is zero,
+        # so a red run supplied evidence for a green one. The traceback is still printed, so
+        # nothing is lost diagnostically; only the recorded status changes.
+        traceback.print_exc()
+        status = 1
     finally:
         sys.argv = saved_argv
         # Always write the receipt, including on failure: "the route never ran" is exactly
