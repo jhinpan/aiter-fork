@@ -871,8 +871,20 @@ base_result = subprocess.run(
     text=True,
 )
 base = base_result.stdout if base_result.returncode == 0 else ""
+# `git diff` lists tracked modifications only, and `git apply` adds a new file as
+# UNTRACKED -- so a PR that adds a kernel read as touching no kernel code at all. That
+# feeds `kernel_files_changed`, which decides whether a widened tolerance is a
+# deterministic blocker or a NEEDS_WORK pending justification: a PR adding a kernel AND
+# adjusting its tolerance was told "test-only change widens comparison tolerance" and
+# blocked. Untracked additions are part of the change under test.
 changed = subprocess.run(
     ["git", "-C", worktree, "diff", "--name-only", "HEAD"],
+    check=True,
+    capture_output=True,
+    text=True,
+).stdout.splitlines()
+changed += subprocess.run(
+    ["git", "-C", worktree, "ls-files", "--others", "--exclude-standard"],
     check=True,
     capture_output=True,
     text=True,
